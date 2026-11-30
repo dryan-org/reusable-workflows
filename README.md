@@ -61,9 +61,19 @@ or test code. Checkout runs with `persist-credentials: false` so its
 If the repo pins [pedantry](https://github.com/dryan-org/pedantry) (`version`
 under `[tool.pedantry]` in `pyproject.toml`, or `version` in `pedantry.toml`),
 the job runs `pedantry check --diff` at that version, via `uvx` from GitHub,
-after setup and before the language steps. It fails when a managed file drifted
+after the language steps. It fails when a managed file drifted
 from what `pedantry sync` would write. Repos without a pin skip the step
 silently.
+
+### Python lint and type checks
+
+A pinned repo with a root `pyproject.toml` also runs `ruff check`,
+`ruff format --check`, `ty check` and `vulture` after the tests. All are gating,
+use the repo's own config and run at the versions in its lockfile. A tool the
+repo does not depend on is skipped with a warning (`uv add --dev ty`). Plain
+`vulture` runs when `[tool.vulture]` sets `paths`; otherwise it checks the
+tracked `.py` files. The step also fails if ty reports that it checked no files
+(`include = ["."]` in `[tool.ty.src]` matches nothing; use `["./"]`).
 
 ### Repo setup hook
 

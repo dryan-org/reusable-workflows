@@ -32,6 +32,11 @@ name: Dependency CI
 # the job when managed files drift. No pin, no step. It runs last, with the
 # system Python only, so it cannot change which interpreter the language steps use.
 #
+# A pinned repo with a root pyproject.toml also gets `ruff check`,
+# `ruff format --check`, `ty check` and `vulture` (gating), using its own config
+# and the versions in its lockfile. A tool it does not depend on is skipped with
+# a warning.
+#
 # Per-repo setup: if the caller has .github/actions/ci-setup/action.yml, it runs
 # after checkout and before submodule init. Composite actions cannot read
 # secrets, so the secrets this workflow received are passed in as the JSON
@@ -241,6 +246,26 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "npm=$npm python=$python cargo=$cargo"
 
+      # Read early for the python lint step; uses the runner's Python only.
+      - name: Find pedantry pin
+        id: pedantry
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=""
+          for f in pyproject.toml pedantry.toml; do
+            [ -f "$f" ] || continue
+            version="$(python3 -c '
+          import sys, tomllib
+          with open(sys.argv[1], "rb") as fh:
+              data = tomllib.load(fh)
+          table = data.get("tool", {}).get("pedantry", {}) if sys.argv[1] == "pyproject.toml" else data
+          print(table.get("version", ""))
+          ' "$f")"
+            [ -n "$version" ] && break
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       # ---------------- npm ----------------
       - if: steps.d.outputs.npm == 'true'
         uses: actions/setup-node@v7
@@ -309,6 +334,65 @@ jobs:
           fi
           uvx pip-audit || echo "::warning::pip-audit reported issues (advisory)"
 
+      # Only for repos that pin pedantry: their ruff, ty and vulture config is
+      # known good. Each tool runs at the version in the repo's lockfile (never
+      # a newer one, which could fail a build nobody changed); a tool the repo
+      # does not depend on is skipped with a warning. All of them run before the
+      # step fails, so one push shows every problem.
+      - name: python - lint and types
+        if: steps.d.outputs.python == 'true' && steps.pedantry.outputs.version != '' && hashFiles('pyproject.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=()
+          has() {
+            [ -x ".venv/bin/$1" ] && return 0
+            echo "::warning::$1 is not a dependency of this repo; skipped (uv add --dev $1)"
+            return 1
+          }
+          check() {
+            local name="$1"
+            shift
+            echo "::group::$name"
+            "$@" || failed+=("$name")
+            echo "::endgroup::"
+          }
+          # ty exits 0 when its include matches nothing (include = ["."] does)
+          ty_check() {
+            local out rc=0
+            out="$(uv run --no-sync ty check 2>&1)" || rc=$?
+            printf '%s\n' "$out"
+            if [ -n "$(git ls-files '*.py')" ] && grep -q 'No python files found' <<< "$out"; then
+              echo '::error::ty checked no files; fix [tool.ty.src] include ("./" works, "." does not)'
+              return 1
+            fi
+            return "$rc"
+          }
+          if has ruff; then
+            check "ruff check" uv run --no-sync ruff check --output-format=github .
+            check "ruff format" uv run --no-sync ruff format --check --diff .
+          fi
+          if has ty; then check "ty" ty_check; fi
+          if has vulture; then
+            # Bare vulture needs `paths` in [tool.vulture]. Without them, pass
+            # the tracked files: `vulture .` would also walk .venv.
+            paths="$(python3 -c '
+          import tomllib
+          with open("pyproject.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          print("yes" if data.get("tool", {}).get("vulture", {}).get("paths") else "")
+          ')"
+            if [ -n "$paths" ]; then
+              check "vulture" uv run --no-sync vulture
+            elif [ -n "$(git ls-files '*.py')" ]; then
+              check "vulture" bash -c "git ls-files -z '*.py' | xargs -0 uv run --no-sync vulture"
+            fi
+          fi
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::failed: $(IFS=,; echo "${failed[*]}")"
+            exit 1
+          fi
+
       # ---------------- cargo ----------------
       - if: steps.d.outputs.cargo == 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -324,25 +408,6 @@ jobs:
           cargo audit || echo "::warning::cargo audit reported issues (advisory)"
 
       # ---------------- pedantry (last, after every language step) ----------------
-      - name: Find pedantry pin
-        id: pedantry
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=""
-          for f in pyproject.toml pedantry.toml; do
-            [ -f "$f" ] || continue
-            version="$(python3 -c '
-          import sys, tomllib
-          with open(sys.argv[1], "rb") as fh:
-              data = tomllib.load(fh)
-          table = data.get("tool", {}).get("pedantry", {}) if sys.argv[1] == "pyproject.toml" else data
-          print(table.get("version", ""))
-          ' "$f")"
-            [ -n "$version" ] && break
-          done
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - if: steps.pedantry.outputs.version != '' && steps.d.outputs.python != 'true'
         uses: astral-sh/setup-uv@v5
 
